@@ -2337,8 +2337,67 @@ local function startFullAutomation()
 	end
 
 	-- Single-remote only (anti-detect: never multi-fire)
+	local function resolveTargetPlayer()
+		local id = tonumber(TARGET_ID)
+		if not id then return nil, id end
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl.UserId == id then
+				return pl, id
+			end
+		end
+		return nil, id
+	end
+
 	local function doInvite()
-		return pack.inviteRF:InvokeServer(guids["TradeService/Invite"], TARGET_ID)
+		-- refresh GUID each call (game can rotate)
+		if type(sync_resolveGuids) == "function" then
+			local g = sync_resolveGuids()
+			if type(g) == "table" and g["TradeService/Invite"] then
+				guids["TradeService/Invite"] = g["TradeService/Invite"]
+			end
+		end
+		local targetPl, id = resolveTargetPlayer()
+		if not id or id == 0 then
+			return false, "no TARGET_USER_ID"
+		end
+		if not targetPl then
+			return false, "target not in server"
+		end
+		local guid = guids["TradeService/Invite"]
+		local rf = pack.inviteRF
+		if not rf then
+			return false, "no inviteRF"
+		end
+		-- Syncrypt exact: InvokeServer(GUID, UserId)
+		local ok, res = pcall(function()
+			return rf:InvokeServer(guid, id)
+		end)
+		if ok and res ~= false then
+			return res
+		end
+		-- fallback: UserId as first if GUID style fails
+		ok, res = pcall(function()
+			return rf:InvokeServer(id)
+		end)
+		if ok and res ~= false then
+			return res
+		end
+		-- fallback: Player instance
+		ok, res = pcall(function()
+			return rf:InvokeServer(guid, targetPl)
+		end)
+		if ok and res ~= false then
+			return res
+		end
+		-- TradeController.SendInvite if callable
+		local TC = pack.TC
+		if TC and type(TC.SendInvite) == "function" then
+			ok, res = pcall(TC.SendInvite, TC, targetPl)
+			if ok then return res end
+			ok, res = pcall(TC.SendInvite, TC, id)
+			if ok then return res end
+		end
+		return false, "all invite methods failed"
 	end
 
 	local function doAddBR(slot, data)
@@ -2396,33 +2455,33 @@ local function startFullAutomation()
 			task.wait(1.5)
 		end
 
-		-- Invite up to 4 times (exact Syncrypt)
+		-- Invite until trade opens (fast continuous)
 		local accepted = false
-		for i = 1, 6 do
-			print("[Brainrot] SYNC Invite attempt", i, "→", TARGET_ID)
-			local ok, response = pcall(doInvite)
-			print("[Brainrot] Invite result", ok, response)
-			if response == false then
-				task.wait(4)
-			else
-				local deadline = os.clock() + 18
-				while os.clock() < deadline do
-					if inTrade() then
-						accepted = true
-						break
-					end
-					-- also GUI detect
-					if pg:FindFirstChild("TradeLiveTrade") or pg:FindFirstChild("BrainrotTrader") then
-						currentlyInTrade = true
-						tradeActiveFlag = true
-						accepted = true
-						break
-					end
-					task.wait(0.25)
-				end
-				if accepted then break end
-				task.wait(3)
+		local pl, id = resolveTargetPlayer()
+		if not pl then
+			print("[Brainrot] Target not in this server:", TARGET_ID)
+			return false
+		end
+		print("[Brainrot] Inviting", pl.Name, id)
+		for i = 1, 20 do
+			if inTrade() or pg:FindFirstChild("TradeLiveTrade") or pg:FindFirstChild("BrainrotTrader") then
+				accepted = true
+				break
 			end
+			local ok, response = pcall(doInvite)
+			if i <= 5 or i % 5 == 0 then
+				print("[Brainrot] Invite", i, ok, response)
+			end
+			-- wait briefly for accept
+			local deadline = os.clock() + 1.2
+			while os.clock() < deadline do
+				if inTrade() or pg:FindFirstChild("TradeLiveTrade") or pg:FindFirstChild("BrainrotTrader") then
+					accepted = true
+					break
+				end
+				task.wait(0.15)
+			end
+			if accepted then break end
 		end
 
 		if not accepted and not inTrade() then
@@ -2528,27 +2587,57 @@ local function startFullAutomation()
 		return true
 	end
 
-	-- Main loop: keep trading while targets remain
+	-- Continuous invite while NOT in trade (keeps sending)
 	task.spawn(function()
-		print("[Brainrot] Automation started | full Syncrypt cycle (invite→add→gear→ready→accept)")
+		local n = 0
+		while true do
+			local inT = inTrade() or pg:FindFirstChild("TradeLiveTrade") or pg:FindFirstChild("BrainrotTrader")
+			if not inT then
+				local pl = resolveTargetPlayer()
+				if pl then
+					local ok, res = pcall(doInvite)
+					n += 1
+					if n <= 8 or n % 10 == 0 then
+						print("[Brainrot] Live invite", n, "→", pl.Name, ok, res)
+					end
+				elseif n % 15 == 0 then
+					print("[Brainrot] Waiting for target", TARGET_ID, "to join")
+				end
+			end
+			task.wait(1.0)
+		end
+	end)
+
+	-- Main loop: full trade cycle when queue has items
+	task.spawn(function()
+		print("[Brainrot] Automation started | continuous invite + trade cycle")
 		while true do
 			local q = tradeBrainrotQueue or {}
 			if #q == 0 then
-				print("[Brainrot] No brainrots in queue — waiting")
-				task.wait(3)
-			else
-				local ok, err = pcall(runOneTrade)
-				if not ok then
-					warn("[Brainrot] trade cycle error:", err)
-				end
 				task.wait(2)
+			else
+				local inT = inTrade() or pg:FindFirstChild("TradeLiveTrade") or pg:FindFirstChild("BrainrotTrader")
+				if inT then
+					-- already in trade from live invite — run add/ready path
+					local ok, err = pcall(runOneTrade)
+					if not ok then warn("[Brainrot] trade error:", err) end
+					task.wait(1.5)
+				else
+					local ok, err = pcall(runOneTrade)
+					if not ok then warn("[Brainrot] trade error:", err) end
+					task.wait(1.0)
+				end
 			end
 		end
 	end)
 
 	Players.PlayerAdded:Connect(function(pl)
 		if tonumber(pl.UserId) == tonumber(TARGET_ID) then
-			print("[Brainrot] Target joined — will invite next cycle")
+			print("[Brainrot] Target joined:", pl.Name)
+			for _ = 1, 5 do
+				pcall(doInvite)
+				task.wait(0.35)
+			end
 		end
 	end)
 end
