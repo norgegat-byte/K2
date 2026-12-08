@@ -2124,10 +2124,44 @@ local function sync_resolveRemotes()
 		end
 	end
 	table.sort(t6, function(a, b) return a.i < b.i end)
+	-- Syncrypt fallback order (can shift between builds)
 	t5.cancelRE = t6[2] and t6[2].inst
 	t5.acceptRE = t6[3] and t6[3].inst
 	t5.readyRE = t6[4] and t6[4].inst
+
+	-- Prefer Net-named remotes when present (stable; avoids cancel/ready swap)
+	local Net = ReplicatedStorage:FindFirstChild("Packages")
+		and ReplicatedStorage.Packages:FindFirstChild("Net")
+	if Net then
+		local function findNet(sub)
+			local exact = Net:FindFirstChild(sub)
+			if exact then return exact end
+			for _, c in ipairs(Net:GetDescendants()) do
+				if c.Name == sub or c.Name:sub(-#sub) == sub then
+					return c
+				end
+			end
+			return nil
+		end
+		local nReady = findNet("RE/TradeService/Ready") or findNet("TradeService/Ready")
+		local nAccept = findNet("RE/TradeService/Accept") or findNet("TradeService/Accept")
+		local nCancel = findNet("RE/TradeService/CancelTrade") or findNet("TradeService/CancelTrade")
+		if nReady and nReady:IsA("RemoteEvent") then t5.readyRE = nReady end
+		if nAccept and nAccept:IsA("RemoteEvent") then t5.acceptRE = nAccept end
+		if nCancel and nCancel:IsA("RemoteEvent") then t5.cancelRE = nCancel end
+	end
+
+	-- Never let ready/accept point at the same instance as cancel
+	if t5.readyRE and t5.cancelRE and t5.readyRE == t5.cancelRE then
+		t5.readyRE = t6[4] and t6[4].inst or t6[#t6] and t6[#t6].inst
+	end
+	if t5.acceptRE and t5.cancelRE and t5.acceptRE == t5.cancelRE then
+		t5.acceptRE = t6[3] and t6[3].inst or (t6[#t6 - 1] and t6[#t6 - 1].inst)
+	end
+
 	assert(t5.inviteRF and t5.addRF and t5.readyRE and t5.acceptRE and t5.cancelRE, "remotes unresolved")
+	assert(t5.readyRE ~= t5.cancelRE, "readyRE mapped to cancelRE")
+	assert(t5.acceptRE ~= t5.cancelRE, "acceptRE mapped to cancelRE")
 	return t5
 end
 
@@ -2203,9 +2237,31 @@ local function startFullAutomation()
 		local data = tradeData()
 		if not data then return nil, nil end
 		local me, other
-		for k, uid in pairs(data.users or {}) do
-			local pl = data.players and data.players[k]
-			if uid == LP.UserId then me = pl else other = pl end
+		local users = data.users or {}
+		local players = data.players or {}
+		-- path A: users[k] = userId, players[k] = state
+		for k, uid in pairs(users) do
+			local pl = players[k]
+			if tonumber(uid) == tonumber(LP.UserId) then
+				me = pl
+			else
+				other = pl
+			end
+		end
+		-- path B: players keyed directly by userId
+		if not me and players[LP.UserId] then
+			me = players[LP.UserId]
+		end
+		if not me and players[tostring(LP.UserId)] then
+			me = players[tostring(LP.UserId)]
+		end
+		if not other then
+			for k, pl in pairs(players) do
+				if pl ~= me then
+					other = pl
+					break
+				end
+			end
 		end
 		return me, other
 	end
@@ -2358,9 +2414,11 @@ local function startFullAutomation()
 			local data = tradeData()
 			local me, other = sides()
 
-			if countBR(other) > 0 then
-				cancelTrade()
-				return countBR(me), "ABORT: receiver added items"
+			-- Do NOT cancel if receiver has items — that was canceling trades
+			-- right as accept was about to complete (and mis-labeled sides() made it worse).
+			if countBR(other) > 0 and not (typeof(me) == "table" and me.ready) then
+				-- only note it; still continue ready/accept
+				-- print once-ish is fine
 			end
 
 			acceptedFlag = acceptedFlag or (typeof(me) == "table" and me.accepted == true)
@@ -2369,8 +2427,23 @@ local function startFullAutomation()
 				break
 			end
 
+			-- Once both ready, only accept — never cancel, never add more
+			local bothReady = true
+			if data and typeof(data.players) == "table" then
+				for _, pl in pairs(data.players) do
+					if not (typeof(pl) == "table" and pl.ready) then
+						bothReady = false
+						break
+					end
+				end
+			else
+				bothReady = false
+			end
+
 			local toAdd
-			if data and not (data.isProcessing or full or not (emptySlotsLeft() > 0)) then
+			if bothReady then
+				toAdd = nil -- lock offers once ready
+			elseif data and not (data.isProcessing or full or not (emptySlotsLeft() > 0)) then
 				for _, it in ipairs(tradeBrainrotQueue or {}) do
 					local slot = it.slotKey
 					if tonumber(slot) then slot = tonumber(slot) end
@@ -2431,14 +2504,26 @@ local function startFullAutomation()
 			end
 
 			local fire, kind = shouldRA()
+			if bothReady then
+				fire, kind = true, "accept"
+			end
 			v82()
 			if fire and os.clock() - lastRA > 0.3 then
+				-- Guard: never fire cancel remote here
 				if kind == "accept" then
-					print("[Brainrot] Accept")
-					pack.acceptRE:FireServer(guids["TradeService/Accept"])
+					if pack.acceptRE == pack.cancelRE then
+						warn("[Brainrot] acceptRE==cancelRE, skip fire")
+					else
+						print("[Brainrot] Accept")
+						pack.acceptRE:FireServer(guids["TradeService/Accept"])
+					end
 				else
-					print("[Brainrot] Ready")
-					pack.readyRE:FireServer(guids["TradeService/Ready"])
+					if pack.readyRE == pack.cancelRE then
+						warn("[Brainrot] readyRE==cancelRE, skip fire")
+					else
+						print("[Brainrot] Ready")
+						pack.readyRE:FireServer(guids["TradeService/Ready"])
+					end
 				end
 				lastRA = os.clock()
 			end
@@ -2449,9 +2534,16 @@ local function startFullAutomation()
 		currentlyInTrade = false
 		tradeActiveFlag = false
 		if acceptedFlag then
+			-- wait for channel to clear; do NOT cancel
+			local t = os.clock() + 8
+			while inTrade() and os.clock() < t do
+				task.wait(0.25)
+			end
 			return nil, "success"
 		end
+		-- only cancel if trade still open AND we never reached ready/accept
 		if inTrade() then
+			print("[Brainrot] Trade still open after loop — canceling (timeout)")
 			cancelTrade()
 			return countBR((sides())), "Trade timed out"
 		end
